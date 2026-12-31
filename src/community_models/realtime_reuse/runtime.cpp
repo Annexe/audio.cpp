@@ -206,7 +206,8 @@ private:
         projected = modules::TransposeModule({{0, 2, 1, 3}, 3}).build(ctx_, projected);
         // Metal opts into the existing compact scan and stateless causal convolution.
         const bool fused_mamba = ctx_.backend_type == core::BackendType::Vulkan ||
-            ctx_.backend_type == core::BackendType::Metal;
+            ctx_.backend_type == core::BackendType::Metal ||
+            ctx_.backend_type == core::BackendType::Sycl;
         const bool compact_scan = fused_mamba && weights_.at(prefix + ".dt_proj.weight").tensor->type == GGML_TYPE_F32;
         const bool fused_conv = fused_mamba && !(streaming_ && temporal);
         if (streaming_ && temporal) {
