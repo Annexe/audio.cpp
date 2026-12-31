@@ -4806,6 +4806,7 @@ static bool ggml_sycl_compute_forward(ggml_backend_sycl_context & ctx, struct gg
             ggml_sycl_rope_back(ctx, dst);
             break;
         case GGML_OP_IM2COL:
+        case GGML_OP_IM2COL_FAST_1D:
             ggml_sycl_im2col(ctx, dst);
             break;
         case GGML_OP_CONV_TRANSPOSE_2D:
@@ -5953,6 +5954,7 @@ static bool ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, const g
                    ggml_is_contiguous(op->src[1]) &&
                    ggml_is_contiguous(op);
         case GGML_OP_IM2COL:
+        case GGML_OP_IM2COL_FAST_1D:
         case GGML_OP_IM2COL_3D:
         case GGML_OP_UPSCALE:
             return true;
