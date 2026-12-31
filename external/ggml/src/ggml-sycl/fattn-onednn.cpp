@@ -32,17 +32,19 @@ bool ggml_sycl_flash_attn_ext_onednn_supported(int device, const ggml_tensor * d
     const ggml_tensor * mask  = dst->src[3];
     const ggml_tensor * sinks = dst->src[4];
 
-    if (Q->type != GGML_TYPE_F32 || K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16 ||
+    if (Q->type != GGML_TYPE_F32 ||
+        (K->type != GGML_TYPE_F16 && K->type != GGML_TYPE_F32) ||
+        (V->type != GGML_TYPE_F16 && V->type != GGML_TYPE_F32) ||
         dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst)) {
         return false;
     }
     if (sinks != nullptr) {
         return false;
     }
-    // The mask node is left out of the SDPA graph when there is no mask. With one, it is bound as a
-    // dense [q, seq] plane of F16 values, so its rows must be exactly the active KV length.
     if (mask != nullptr && (mask->type != GGML_TYPE_F16 || mask->ne[0] != K->ne[1] || mask->ne[1] != Q->ne[1] ||
-                            mask->ne[2] != 1 || mask->ne[3] != 1 || !ggml_is_contiguous(mask))) {
+                            (mask->ne[2] != 1 && mask->ne[2] != Q->ne[2]) ||
+                            (mask->ne[3] != 1 && mask->ne[3] != Q->ne[3]) ||
+                            !ggml_is_contiguous(mask))) {
         return false;
     }
     float max_bias = 0.0f, logit_softcap = 0.0f;
@@ -52,7 +54,7 @@ bool ggml_sycl_flash_attn_ext_onednn_supported(int device, const ggml_tensor * d
         return false;
     }
     const int64_t d = K->ne[0];
-    if (Q->ne[0] != d || V->ne[0] != d || Q->ne[3] != 1 || K->ne[3] != 1 || V->ne[3] != 1) {
+    if (Q->ne[0] != d || V->ne[0] != d || Q->ne[3] < 1 || K->ne[3] != Q->ne[3] || V->ne[3] != Q->ne[3]) {
         return false;
     }
     if (K->ne[1] != V->ne[1] || K->ne[2] != V->ne[2] || K->ne[2] == 0 || Q->ne[2] % K->ne[2] != 0) {
@@ -126,15 +128,19 @@ struct sdpa_partition {
 };
 
 // Build + compile the GQA SDPA graph: MatMul -> Divide -> [Add mask] -> SoftMax -> MatMul.
-static sdpa_partition build_sdpa(const engine & eng, int H, int Hkv, int q, int seq, int d, bool has_mask,
+static sdpa_partition build_sdpa(const engine & eng, int mb, int H, int Hkv, int q, int seq, int d,
+                                 bool has_mask, int mask_mb, int mask_h,
                                  const std::array<int64_t, 5> & k_str, const std::array<int64_t, 5> & v_str) try {
     using ltype = logical_tensor::layout_type;
     using dt    = logical_tensor::data_type;
     using ldims = logical_tensor::dims;
     const dt    fi = dt::f32, t = dt::f16;
     const int   rep = H / Hkv;
-    const ldims q_sz = {1, Hkv, rep, q, d}, kv_sz = {1, Hkv, 1, seq, d}, s_sz = {1, Hkv, rep, q, seq},
-                sc = {1, 1, 1, 1, 1}, msk = {1, 1, 1, q, seq}, o_sz = {1, Hkv, rep, q, d};
+    const int   mask_hkv = (has_mask && mask_h == H) ? Hkv : 1;
+    const int   mask_rep = (has_mask && mask_h == H) ? rep : 1;
+    const int   m_mb     = has_mask ? mask_mb : 1;
+    const ldims q_sz = {mb, Hkv, rep, q, d}, kv_sz = {mb, Hkv, 1, seq, d}, s_sz = {mb, Hkv, rep, q, seq},
+                sc = {1, 1, 1, 1, 1}, msk = {m_mb, mask_hkv, mask_rep, q, seq}, o_sz = {mb, Hkv, rep, q, d};
     const ldims k_st(k_str.begin(), k_str.end()), v_st(v_str.begin(), v_str.end());
     int64_t        id = 0;
     sdpa_partition E;
@@ -208,7 +214,9 @@ void ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, ggml_tenso
     const int64_t Hkv = K->ne[2];   // n_head_kv
     const int64_t H   = Q->ne[2];   // n_head
     const int64_t q   = Q->ne[1];   // n_tok
-    const int64_t mb  = Q->ne[3];   // batch (== 1, gated)
+    const int64_t mb      = Q->ne[3];
+    const int64_t mask_mb = mask != nullptr ? mask->ne[3] : 1;
+    const int64_t mask_h  = mask != nullptr ? mask->ne[2] : 1;
 
     float kq_scale = 1.0f;
     memcpy(&kq_scale, (const float *) dst->op_params + 0, sizeof(float));
@@ -218,21 +226,20 @@ void ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, ggml_tenso
     dnnl::stream    strm   = ctx.stream_dnnl(stream);
 
     // Q: always f32 -- copy to dense f16.
-    ggml_sycl_pool_alloc<sycl::half> Qf_pool(ctx.pool(), (size_t) H * q * d);
+    ggml_sycl_pool_alloc<sycl::half> Qf_pool(ctx.pool(), (size_t) mb * H * q * d);
     sycl::half * Qf_ptr = Qf_pool.get();
     cont_to_f16_sycl<float>((const char *) Q->data, Qf_ptr, d, q, H, mb, Q->nb[1], Q->nb[2], Q->nb[3], stream);
 
-    // K/V: bind the f16 tensors in place when their strides are whole elements; otherwise stage a
-    // dense copy, the layout the default strides describe.
+    // K/V: bind f16 tensors in place when their strides are whole elements; otherwise stage a dense f16 copy.
     auto bindable = [](const ggml_tensor * t) {
-        return t->nb[0] == sizeof(sycl::half) && t->nb[1] % sizeof(sycl::half) == 0 &&
+        return t->type == GGML_TYPE_F16 &&
+               t->nb[0] == sizeof(sycl::half) && t->nb[1] % sizeof(sycl::half) == 0 &&
                t->nb[2] % sizeof(sycl::half) == 0 && t->nb[3] % sizeof(sycl::half) == 0;
     };
     auto elem_strides = [](const ggml_tensor * t) {
         const int64_t s1 = (int64_t) (t->nb[1] / t->nb[0]);
         const int64_t s2 = (int64_t) (t->nb[2] / t->nb[0]);
         const int64_t s3 = (int64_t) (t->nb[3] / t->nb[0]);
-        // dims are {mb=1, Hkv, rep=1, seq, d}; the size-1 dims at 0 and 2 never advance an address.
         return std::array<int64_t, 5>{ s3, s2, s2, s1, 1 };
     };
 
@@ -248,12 +255,20 @@ void ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, ggml_tenso
         k_str = elem_strides(K);
         v_str = elem_strides(V);
     } else {
-        Kf_pool.emplace(ctx.pool(), (size_t) Hkv * seq * d);
-        Vf_pool.emplace(ctx.pool(), (size_t) Hkv * seq * d);
+        Kf_pool.emplace(ctx.pool(), (size_t) mb * Hkv * seq * d);
+        Vf_pool.emplace(ctx.pool(), (size_t) mb * Hkv * seq * d);
         K_ptr = Kf_pool->get();
         V_ptr = Vf_pool->get();
-        cont_to_f16_sycl<sycl::half>((const char *) K->data, K_ptr, d, seq, Hkv, mb, K->nb[1], K->nb[2], K->nb[3], stream);
-        cont_to_f16_sycl<sycl::half>((const char *) V->data, V_ptr, d, seq, Hkv, mb, V->nb[1], V->nb[2], V->nb[3], stream);
+        if (K->type == GGML_TYPE_F16) {
+            cont_to_f16_sycl<sycl::half>((const char *) K->data, K_ptr, d, seq, Hkv, mb, K->nb[1], K->nb[2], K->nb[3], stream);
+        } else {
+            cont_to_f16_sycl<float>((const char *) K->data, K_ptr, d, seq, Hkv, mb, K->nb[1], K->nb[2], K->nb[3], stream);
+        }
+        if (V->type == GGML_TYPE_F16) {
+            cont_to_f16_sycl<sycl::half>((const char *) V->data, V_ptr, d, seq, Hkv, mb, V->nb[1], V->nb[2], V->nb[3], stream);
+        } else {
+            cont_to_f16_sycl<float>((const char *) V->data, V_ptr, d, seq, Hkv, mb, V->nb[1], V->nb[2], V->nb[3], stream);
+        }
     }
 
     // divide-by-(1/scale) reproduces ggml's score *= kq_scale. The scale is written from a kernel so
@@ -264,22 +279,24 @@ void ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, ggml_tenso
     stream->single_task([=]() { *scale_dev = scale_h; });
 
     // f16 contiguous SDPA out [mb,H,q,d]
-    ggml_sycl_pool_alloc<sycl::half> outf_pool(ctx.pool(), (size_t) H * q * d);
+    ggml_sycl_pool_alloc<sycl::half> outf_pool(ctx.pool(), (size_t) mb * H * q * d);
     sycl::half * outf_ptr = outf_pool.get();
 
-    // compile once per (device, shape, mask presence, KV strides), reuse across layers and calls.
+    // compile once per (device, batch, shape, mask dims, KV strides), reuse across layers and calls.
     if (!ctx.sdpa_partitions) {
         ctx.sdpa_partitions = std::make_shared<std::unordered_map<std::string, sdpa_partition>>();
     }
     auto & cache = *static_cast<std::unordered_map<std::string, sdpa_partition> *>(ctx.sdpa_partitions.get());
-    char keyb[256];
-    snprintf(keyb, sizeof(keyb), "%d:%d:%lld:%lld:%lld:%lld:%lld:%lld:%lld:%lld:%lld:%lld:%lld", ctx.device,
-             mask != nullptr ? 1 : 0, (long long) H, (long long) Hkv, (long long) q, (long long) seq, (long long) d,
+    char keyb[320];
+    snprintf(keyb, sizeof(keyb), "%d:%d:%lld:%lld:%lld:%lld:%lld:%lld:%lld:%lld:%lld:%lld:%lld:%lld:%lld:%lld",
+             ctx.device, mask != nullptr ? 1 : 0, (long long) mb, (long long) mask_mb, (long long) mask_h,
+             (long long) H, (long long) Hkv, (long long) q, (long long) seq, (long long) d,
              (long long) k_str[0], (long long) k_str[1], (long long) k_str[3],
              (long long) v_str[0], (long long) v_str[1], (long long) v_str[3]);
     auto it = cache.find(keyb);
     if (it == cache.end()) {
-        it = cache.emplace(keyb, build_sdpa(eng, (int) H, (int) Hkv, (int) q, (int) seq, (int) d, mask != nullptr, k_str, v_str)).first;
+        it = cache.emplace(keyb, build_sdpa(eng, (int) mb, (int) H, (int) Hkv, (int) q, (int) seq, (int) d,
+                                            mask != nullptr, (int) mask_mb, (int) mask_h, k_str, v_str)).first;
     }
     sdpa_partition & E = it->second;
     if (!E.ok) {
