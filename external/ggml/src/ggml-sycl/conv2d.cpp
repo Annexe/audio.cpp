@@ -16,6 +16,7 @@ struct conv2d_params {
     const int64_t DL_X, DL_Y;
     const int64_t IC, OC, B;
     const int64_t total;
+    const sycl::uint3 OW_fd, OH_fd, OC_fd;
 };
 
 template <typename T>
@@ -29,12 +30,12 @@ static void conv2d_direct_kernel(
     const int64_t idx = (int64_t)id[0];
     if (idx >= P.total) return;
 
-    const int64_t ow = idx % P.OW;
-    const int64_t t1 = idx / P.OW;
-    const int64_t oh = t1 % P.OH;
-    const int64_t t2 = t1 / P.OH;
-    const int64_t oc = t2 % P.OC;
-    const int64_t b  = t2 / P.OC;
+    const uint32_t t1 = fastdiv((uint32_t) idx, P.OW_fd);
+    const uint32_t t2 = fastdiv(t1, P.OH_fd);
+    const int64_t  b  = fastdiv(t2, P.OC_fd);
+    const int64_t  ow = idx - (int64_t) t1 * P.OW;
+    const int64_t  oh = (int64_t) t1 - (int64_t) t2 * P.OH;
+    const int64_t  oc = (int64_t) t2 - b * P.OC;
 
     float acc = 0.0f;
     for (int64_t ic = 0; ic < P.IC; ++ic) {
@@ -197,7 +198,8 @@ void ggml_sycl_op_conv2d(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     const int64_t DL_X = opts[4], DL_Y = opts[5];
 
     const int64_t total = B * OC * OH * OW;
-    const conv2d_params params = { IW, IH, OW, OH, KW, KH, ST_X, ST_Y, PD_X, PD_Y, DL_X, DL_Y, IC, OC, B, total };
+    const conv2d_params params = { IW, IH, OW, OH, KW, KH, ST_X, ST_Y, PD_X, PD_Y, DL_X, DL_Y, IC, OC, B, total,
+                                   init_fastdiv_values((uint32_t) OW), init_fastdiv_values((uint32_t) OH), init_fastdiv_values((uint32_t) OC) };
     const bool cwhn_x = ggml_is_contiguous_channels(input) && !ggml_is_contiguous(input);
     const bool cwhn_w = ggml_is_contiguous_channels(kernel) && !ggml_is_contiguous(kernel);
 
