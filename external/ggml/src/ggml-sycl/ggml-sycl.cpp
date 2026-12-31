@@ -56,6 +56,8 @@
 #include "ggml-sycl/add-id.hpp"
 #include "ggml-sycl/backend.hpp"
 #include "ggml-sycl/common.hpp"
+#include "ggml-sycl/col2im-1d.hpp"
+#include "ggml-sycl/conv2d.hpp"
 #include "ggml-sycl/element_wise.hpp"
 #include "ggml-sycl/gemm.hpp"
 #include "ggml-sycl/getrows.hpp"
@@ -82,6 +84,8 @@ int g_ggml_sycl_disable_dnn = 0;
 int g_ggml_sycl_fa_onednn = 1;
 int g_ggml_sycl_fa_onednn_max_kv = 0;
 int g_ggml_sycl_weight_f16_cache = 0;
+int g_ggml_sycl_w8a8_onednn = 0;
+int g_ggml_sycl_w8a8_min_cols = 32;
 int g_ggml_sycl_graph_eviction_timeout = 10;
 int g_ggml_sycl_prioritize_dmmv = 0;
 int g_ggml_sycl_use_async_mem_op = 0;
@@ -314,6 +318,8 @@ static void ggml_check_sycl() try {
         g_ggml_sycl_fa_onednn = get_sycl_env("GGML_SYCL_FA_ONEDNN", 1);
         g_ggml_sycl_fa_onednn_max_kv = get_sycl_env("GGML_SYCL_FA_ONEDNN_MAX_KV", 0);
         g_ggml_sycl_weight_f16_cache = get_sycl_env("GGML_SYCL_WEIGHT_F16_CACHE", 0);
+        g_ggml_sycl_w8a8_onednn = get_sycl_env("GGML_SYCL_W8A8_ONEDNN", 0);
+        g_ggml_sycl_w8a8_min_cols = std::max(1, get_sycl_env("GGML_SYCL_W8A8_MIN_COLS", 32));
         g_ggml_sycl_graph_eviction_timeout = get_sycl_env("GGML_SYCL_GRAPH_EVICTION_TIMEOUT", 10);
         g_ggml_sycl_prioritize_dmmv = get_sycl_env("GGML_SYCL_PRIORITIZE_DMMV", 0);
 #ifdef GGML_SYCL_SUPPORT_LEVEL_ZERO
@@ -391,6 +397,9 @@ static void ggml_check_sycl() try {
         GGML_LOG_INFO("  GGML_SYCL_FA_ONEDNN: %d\n", g_ggml_sycl_fa_onednn);
         GGML_LOG_INFO("  GGML_SYCL_FA_ONEDNN_MAX_KV: %d\n", g_ggml_sycl_fa_onednn_max_kv);
         GGML_LOG_INFO("  GGML_SYCL_WEIGHT_F16_CACHE: %d\n", g_ggml_sycl_weight_f16_cache);
+        if (g_ggml_sycl_w8a8_onednn) {
+            GGML_LOG_INFO("  GGML_SYCL_W8A8_ONEDNN: %d (min_cols=%d)\n", g_ggml_sycl_w8a8_onednn, g_ggml_sycl_w8a8_min_cols);
+        }
 #else
         GGML_LOG_INFO("  GGML_SYCL_DISABLE_DNN: DNN disabled by compile flag\n");
 #endif
@@ -2464,6 +2473,64 @@ inline void ggml_sycl_op_mul_mat_sycl(
     }
 #endif
 
+#if GGML_SYCL_DNNL
+    if (g_ggml_sycl_w8a8_onednn && !g_ggml_sycl_disable_dnn &&
+        ggml_sycl_w8a8_supports_type(src0->type) && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        ggml_is_contiguous(src0) && row_low == 0 && row_diff == src0->ne[1] && ldc == row_diff &&
+        src0->ne[2] == 1 && src0->ne[3] == 1 &&
+        ne00 == ne10 && (ne00 % QK_K) == 0 && src1_ncols >= g_ggml_sycl_w8a8_min_cols &&
+        dst->op_params[0] == GGML_PREC_DEFAULT &&
+        DnnlGemmWrapper::supports_s8_gs256(ctx, stream)) {
+        const size_t bpr    = (size_t) (ne00 / QK_K);
+        const size_t ne1    = (size_t) src1_ncols * (size_t) ne10;
+        const size_t ne1_sc = (size_t) src1_ncols * bpr;
+        const int8_t * src1_s8_ptr = nullptr;
+        const float *  src1_sc_ptr = nullptr;
+        ggml_sycl_pool_alloc<int8_t> src1_s8_alloc(ctx.pool());
+        ggml_sycl_pool_alloc<float>  src1_sc_alloc(ctx.pool());
+        if (ne1 > 0 && ne1 <= (64u << 20)) {
+            auto & c = ctx.src1_s8_cache;
+            const size_t src_bytes = ne1 * sizeof(float);
+            if (!(c.valid && c.stream == stream && c.src_ptr == src1_ddf_i &&
+                  c.src_bytes == src_bytes && c.N == src1_ncols && c.K == ne10)) {
+                c.ensure_cap(ne1, ne1_sc, stream);
+                ggml_sycl_quantize_f32_to_s8_gs256(src1_ddf_i, c.buf_s8, c.buf_sc, src1_ncols, ne10, stream);
+                c.src_ptr   = src1_ddf_i;
+                c.src_bytes = src_bytes;
+                c.N         = src1_ncols;
+                c.K         = ne10;
+                c.valid     = true;
+            }
+            src1_s8_ptr = c.buf_s8;
+            src1_sc_ptr = c.buf_sc;
+        } else {
+            src1_s8_alloc.alloc(ne1);
+            src1_sc_alloc.alloc(ne1_sc);
+            ggml_sycl_quantize_f32_to_s8_gs256(src1_ddf_i, src1_s8_alloc.get(), src1_sc_alloc.get(), src1_ncols, ne10, stream);
+            src1_s8_ptr = src1_s8_alloc.get();
+            src1_sc_ptr = src1_sc_alloc.get();
+        }
+        bool src0_reordered = false;
+        if (const auto * src0_extra = static_cast<const ggml_tensor_extra_gpu *>(src0->extra)) {
+            src0_reordered = src0_extra->optimized_feature.reorder;
+        }
+        const size_t ne0_s8 = (size_t) row_diff * (size_t) ne00;
+        const size_t ne0_sc = (size_t) row_diff * bpr;
+        ggml_sycl_pool_alloc<int8_t> src0_s8_alloc(ctx.pool(), ne0_s8);
+        ggml_sycl_pool_alloc<float>  src0_sc_alloc(ctx.pool(), ne0_sc);
+        ggml_sycl_dequantize_to_s8_gs256(src0->type, src0_dd_i, src0_reordered,
+                                         src0_s8_alloc.get(), src0_sc_alloc.get(),
+                                         row_diff, ne00, stream);
+        DnnlGemmWrapper::row_gemm_s8_gs256(ctx, (int) row_diff, (int) src1_ncols, (int) ne00,
+                                           src0_s8_alloc.get(), src0_sc_alloc.get(),
+                                           src1_s8_ptr, src1_sc_ptr,
+                                           dst_dd_i, stream);
+        GGML_UNUSED(src1_ddq_i);
+        GGML_UNUSED(src1_padded_row_size);
+        return;
+    }
+#endif
+
     if ((src0->type == GGML_TYPE_F16 || ggml_is_quantized(src0->type)) && use_fp16 && ggml_is_contiguous(src0) &&
         row_diff == src0->ne[1] && dst->op_params[0] == GGML_PREC_DEFAULT) {
         ggml_sycl_pool_alloc<sycl::half> src0_as_f16(ctx.pool());
@@ -2486,18 +2553,61 @@ inline void ggml_sycl_op_mul_mat_sycl(
                                          : src0_converted;
 
         ggml_sycl_pool_alloc<sycl::half> src1_as_f16(ctx.pool());
-        if (src1->type != GGML_TYPE_F16) {
-            scope_op_debug_print scope_dbg_print(__func__, "/to_fp16_sycl", dst, /*num_src=*/2,
-                                                 " : converting src1 to fp16");
+        const sycl::half * src1_ptr = nullptr;
+        if (src1->type == GGML_TYPE_F16) {
+            src1_ptr = (const sycl::half *)src1->data + src1_padded_row_size;
+        } else {
             const to_fp16_sycl_t to_fp16_sycl = ggml_get_to_fp16_sycl(src1->type, dst);
             GGML_ASSERT(to_fp16_sycl != nullptr);
-            size_t ne = src1_ncols*ne10;
-            src1_as_f16.alloc(ne);
-            to_fp16_sycl(src1_ddf_i, src1_as_f16.get(), ne, stream);
+            const size_t ne = (size_t) src1_ncols * (size_t) ne10;
+            static const bool s_f16_cache_en = []() {
+                const char * e = getenv("GGML_SYCL_SRC1_F16_CACHE");
+                return e == nullptr || atoi(e) != 0;
+            }();
+#if GGML_SYCL_DNNL
+            const bool use_cache = s_f16_cache_en && !g_ggml_sycl_disable_dnn &&
+                src1->type == GGML_TYPE_F32 && ne > 0 && ne <= (64u << 20);
+#else
+            const bool use_cache = false;
+#endif
+            if (use_cache) {
+                auto & c = ctx.src1_f16_cache;
+                const size_t src_bytes = ne * sizeof(float);
+                if (c.valid && c.stream == stream && c.src_ptr == src1_ddf_i &&
+                    c.src_bytes == src_bytes && c.ne == ne &&
+                    c.src_type == (int) src1->type && c.conv_fn == (const void *) to_fp16_sycl) {
+                    src1_ptr = c.buf;
+                } else {
+                    if (c.cap_ne < ne || c.stream != stream) {
+                        if (c.buf != nullptr && c.stream != nullptr) {
+                            c.stream->wait_and_throw();
+                            sycl::free(c.buf, *c.stream);
+                            c.buf    = nullptr;
+                            c.cap_ne = 0;
+                        }
+                        c.buf    = sycl::malloc_device<sycl::half>(ne, *stream);
+                        c.cap_ne = ne;
+                        c.stream = stream;
+                    }
+                    scope_op_debug_print scope_dbg_print(__func__, "/to_fp16_sycl", dst, /*num_src=*/2,
+                                                         " : converting src1 to fp16 (cached)");
+                    to_fp16_sycl(src1_ddf_i, c.buf, ne, stream);
+                    c.src_ptr   = src1_ddf_i;
+                    c.src_bytes = src_bytes;
+                    c.ne        = ne;
+                    c.src_type  = (int) src1->type;
+                    c.conv_fn   = (const void *) to_fp16_sycl;
+                    c.valid     = true;
+                    src1_ptr    = c.buf;
+                }
+            } else {
+                scope_op_debug_print scope_dbg_print(__func__, "/to_fp16_sycl", dst, /*num_src=*/2,
+                                                     " : converting src1 to fp16");
+                src1_as_f16.alloc(ne);
+                to_fp16_sycl(src1_ddf_i, src1_as_f16.get(), ne, stream);
+                src1_ptr = src1_as_f16.get();
+            }
         }
-        const sycl::half *src1_ptr = src1->type == GGML_TYPE_F16
-                ? (const sycl::half *)src1->data + src1_padded_row_size
-                                         : src1_as_f16.get();
 
 #if GGML_SYCL_DNNL
         if (!g_ggml_sycl_disable_dnn) {
@@ -4451,6 +4561,12 @@ static bool ggml_sycl_compute_forward(ggml_backend_sycl_context & ctx, struct gg
         case GGML_OP_CONV_TRANSPOSE_1D:
             ggml_sycl_op_conv_transpose_1d(ctx, dst);
             break;
+        case GGML_OP_CONV_2D:
+            ggml_sycl_op_conv2d(ctx, dst);
+            break;
+        case GGML_OP_COL2IM_1D:
+            ggml_sycl_op_col2im_1d(ctx, dst);
+            break;
         case GGML_OP_CONV_2D_DW:
             ggml_sycl_op_conv_2d_dw(ctx, dst);
             break;
@@ -4923,10 +5039,209 @@ static bool ggml_sycl_can_fuse_rms_mul(const ggml_cgraph * graph, int i) {
     return disjoint(input, mul) && disjoint(weight, mul);
 }
 
+static bool ggml_sycl_glu_only_consumed_by_next(const ggml_cgraph * cgraph, int i) {
+    if (i + 1 >= cgraph->n_nodes) {
+        return false;
+    }
+    const ggml_tensor * glu = cgraph->nodes[i];
+    const ggml_tensor * mm  = cgraph->nodes[i + 1];
+    if (glu->op != GGML_OP_GLU || mm->op != GGML_OP_MUL_MAT || mm->src[1] != glu) {
+        return false;
+    }
+    for (int k = i + 2; k < cgraph->n_nodes; ++k) {
+        const ggml_tensor * u = cgraph->nodes[k];
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            if (u->src[s] == glu) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static size_t ggml_sycl_tensor_span_bytes(const ggml_tensor * t) {
+    if (ggml_is_contiguous(t)) {
+        return ggml_nbytes(t);
+    }
+    const size_t ts   = ggml_type_size(t->type);
+    const size_t blck = ggml_blck_size(t->type);
+    size_t max_off = 0;
+    for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+        const size_t n = d == 0 ? (size_t) t->ne[d] / blck : (size_t) t->ne[d];
+        if (n > 1) {
+            max_off += (n - 1) * t->nb[d];
+        }
+    }
+    return max_off + ts;
+}
+
+static bool ggml_sycl_glu_mul_mat_s8_fused(ggml_backend_sycl_context & ctx,
+                                           ggml_tensor * glu,
+                                           ggml_tensor * mm) {
+#if GGML_SYCL_DNNL
+    static const bool s_glu_f16_en = []() {
+        const char * e = getenv("GGML_SYCL_GLU_F16_FUSE");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    if (!g_ggml_sycl_w8a8_onednn || !s_glu_f16_en || g_ggml_sycl_disable_dnn) {
+        return false;
+    }
+    const ggml_tensor * src0 = mm->src[0];
+    const ggml_tensor * src1 = mm->src[1];
+    if (src1 != glu || src0 == nullptr || src0->buffer == nullptr || !ggml_backend_buffer_is_sycl(src0->buffer)) {
+        return false;
+    }
+    if (glu->type != GGML_TYPE_F32 || glu->src[0] == nullptr || glu->src[0]->type != GGML_TYPE_F32 ||
+        (glu->src[1] != nullptr && (glu->src[1]->type != GGML_TYPE_F32 || !ggml_is_contiguous_1(glu->src[1]))) ||
+        !ggml_is_contiguous_1(glu->src[0]) || !ggml_is_contiguous(glu)) {
+        return false;
+    }
+    if (!ggml_sycl_w8a8_supports_type(src0->type) || !ggml_is_contiguous(src0) || (src0->ne[0] % QK_K) != 0 ||
+        mm->op_params[0] != GGML_PREC_DEFAULT) {
+        return false;
+    }
+    if (mm->type != GGML_TYPE_F32 || mm->ne[2] != 1 || mm->ne[3] != 1 || glu->ne[2] != 1 || glu->ne[3] != 1 ||
+        src0->ne[2] != 1 || src0->ne[3] != 1 || src0->ne[0] != glu->ne[0] || glu->ne[1] != mm->ne[1]) {
+        return false;
+    }
+    if (mm->ne[1] < g_ggml_sycl_w8a8_min_cols) {
+        return false;
+    }
+    const size_t ne = (size_t) ggml_nelements(glu);
+    if (ne == 0 || ne > (64u << 20) || ne >= ((size_t) 1 << 31)) {
+        return false;
+    }
+    dpct::queue_ptr stream = ctx.stream();
+    if (!DnnlGemmWrapper::supports_s8_gs256(ctx, stream)) {
+        return false;
+    }
+    const int64_t row_diff   = src0->ne[1];
+    const int64_t src1_ncols = mm->ne[1];
+    const int64_t ne00       = src0->ne[0];
+    const size_t  bpr        = (size_t) (ne00 / QK_K);
+    auto & c = ctx.src1_s8_cache;
+    c.ensure_cap(ne, (size_t) src1_ncols * bpr, stream);
+    ggml_sycl_swiglu_to_s8_gs256(ctx, glu, c.buf_s8, c.buf_sc);
+    c.invalidate();
+    bool src0_reordered = false;
+    if (const auto * src0_extra = static_cast<const ggml_tensor_extra_gpu *>(src0->extra)) {
+        src0_reordered = src0_extra->optimized_feature.reorder;
+    }
+    const size_t ne0_s8 = (size_t) row_diff * (size_t) ne00;
+    const size_t ne0_sc = (size_t) row_diff * bpr;
+    ggml_sycl_pool_alloc<int8_t> src0_s8_alloc(ctx.pool(), ne0_s8);
+    ggml_sycl_pool_alloc<float>  src0_sc_alloc(ctx.pool(), ne0_sc);
+    ggml_sycl_dequantize_to_s8_gs256(src0->type, src0->data, src0_reordered,
+                                     src0_s8_alloc.get(), src0_sc_alloc.get(),
+                                     row_diff, ne00, stream);
+    DnnlGemmWrapper::row_gemm_s8_gs256(ctx, (int) row_diff, (int) src1_ncols, (int) ne00,
+                                       src0_s8_alloc.get(), src0_sc_alloc.get(),
+                                       c.buf_s8, c.buf_sc,
+                                       (float *) mm->data, stream);
+    return true;
+#else
+    GGML_UNUSED(ctx); GGML_UNUSED(glu); GGML_UNUSED(mm); return false;
+#endif
+}
+
+static bool ggml_sycl_glu_mul_mat_f16_fused(ggml_backend_sycl_context & ctx,
+                                            ggml_tensor * glu,
+                                            ggml_tensor * mm) {
+#if GGML_SYCL_DNNL && defined(GGML_SYCL_F16)
+    static const bool s_glu_f16_en = []() {
+        const char * e = getenv("GGML_SYCL_GLU_F16_FUSE");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    if (!s_glu_f16_en || g_ggml_sycl_disable_dnn) {
+        return false;
+    }
+    const ggml_tensor * src0 = mm->src[0];
+    const ggml_tensor * src1 = mm->src[1];
+    if (src1 != glu || src0 == nullptr || src0->buffer == nullptr || !ggml_backend_buffer_is_sycl(src0->buffer)) {
+        return false;
+    }
+    if (glu->type != GGML_TYPE_F32 || glu->src[0] == nullptr || glu->src[0]->type != GGML_TYPE_F32 ||
+        (glu->src[1] != nullptr && (glu->src[1]->type != GGML_TYPE_F32 || !ggml_is_contiguous_1(glu->src[1]))) ||
+        !ggml_is_contiguous_1(glu->src[0]) || !ggml_is_contiguous(glu)) {
+        return false;
+    }
+    if (!ggml_is_quantized(src0->type) || !ggml_is_contiguous(src0) || mm->op_params[0] != GGML_PREC_DEFAULT) {
+        return false;
+    }
+    if (mm->type != GGML_TYPE_F32 || mm->ne[2] != 1 || mm->ne[3] != 1 || glu->ne[2] != 1 || glu->ne[3] != 1 ||
+        src0->ne[2] != 1 || src0->ne[3] != 1 || src0->ne[0] != glu->ne[0] || glu->ne[1] != mm->ne[1]) {
+        return false;
+    }
+    if (mm->ne[1] < 2) {
+        return false;
+    }
+    const size_t ne = (size_t) ggml_nelements(glu);
+    if (ne == 0 || ne > (64u << 20) || ne >= ((size_t) 1 << 31)) {
+        return false;
+    }
+    const to_fp16_sycl_t src0_to_fp16 = ggml_get_to_fp16_sycl(src0->type, mm);
+    if (src0_to_fp16 == nullptr) {
+        return false;
+    }
+    auto & c = ctx.src1_f16_cache;
+    dpct::queue_ptr stream = ctx.stream();
+    if (c.cap_ne < ne || c.stream != stream) {
+        if (c.buf != nullptr && c.stream != nullptr) {
+            c.stream->wait_and_throw();
+            sycl::free(c.buf, *c.stream);
+            c.buf    = nullptr;
+            c.cap_ne = 0;
+        }
+        c.buf    = sycl::malloc_device<sycl::half>(ne, *stream);
+        c.cap_ne = ne;
+        c.stream = stream;
+    }
+    ggml_sycl_swiglu_to_f16(ctx, glu, c.buf);
+    c.invalidate();
+    const int64_t row_diff   = src0->ne[1];
+    const int64_t src1_ncols = mm->ne[1];
+    const int64_t ne00       = src0->ne[0];
+    const size_t ne0 = (size_t) row_diff * (size_t) ne00;
+    ggml_sycl_pool_alloc<sycl::half> src0_as_f16(ctx.pool());
+    const sycl::half * src0_ptr = ggml_sycl_cached_f16_weight(src0, (const char *) src0->data, ne0, src0_to_fp16, stream);
+    if (src0_ptr == nullptr) {
+        src0_as_f16.alloc(ne0);
+        src0_to_fp16(src0->data, src0_as_f16.get(), ne0, stream);
+        src0_ptr = src0_as_f16.get();
+    }
+    DnnlGemmWrapper::row_gemm(ctx, row_diff, src1_ncols, ne00,
+                              src0_ptr, DnnlGemmWrapper::to_dt<sycl::half>(),
+                              c.buf, DnnlGemmWrapper::to_dt<sycl::half>(),
+                              (float *) mm->data, DnnlGemmWrapper::to_dt<float>(), stream);
+    return true;
+#else
+    GGML_UNUSED(ctx); GGML_UNUSED(glu); GGML_UNUSED(mm); return false;
+#endif
+}
+
 static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
     ggml_sycl_set_main_device(sycl_ctx->device);
+    sycl_ctx->src1_f16_cache.invalidate();
+    sycl_ctx->src1_s8_cache.invalidate();
+    int prev_i = 0;
 
     for (int i = 0; i < cgraph->n_nodes; i++) {
+        if (sycl_ctx->src1_f16_cache.valid || sycl_ctx->src1_s8_cache.valid) {
+            for (int k = prev_i; k < i; ++k) {
+                const ggml_tensor * w = cgraph->nodes[k];
+                if (!ggml_is_empty(w) && w->op != GGML_OP_RESHAPE && w->op != GGML_OP_TRANSPOSE &&
+                    w->op != GGML_OP_VIEW && w->op != GGML_OP_PERMUTE && w->op != GGML_OP_NONE &&
+                    (w->flags & GGML_TENSOR_FLAG_COMPUTE) && w->data != nullptr) {
+                    const size_t span = ggml_sycl_tensor_span_bytes(w);
+                    sycl_ctx->src1_f16_cache.invalidate_if_overlaps(w->data, span);
+                    sycl_ctx->src1_s8_cache.invalidate_if_overlaps(w->data, span);
+                    if (!sycl_ctx->src1_f16_cache.valid && !sycl_ctx->src1_s8_cache.valid) {
+                        break;
+                    }
+                }
+            }
+        }
+        prev_i = i;
         ggml_tensor * node = cgraph->nodes[i];
         if (ggml_is_empty(node) || node->op == GGML_OP_RESHAPE || node->op == GGML_OP_TRANSPOSE || node->op == GGML_OP_VIEW || node->op == GGML_OP_PERMUTE || node->op == GGML_OP_NONE) {
             continue;
@@ -4944,6 +5259,14 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
 #endif
         if (node->op == GGML_OP_RMS_NORM && ggml_sycl_can_fuse_rms_mul(cgraph, i)) {
             ggml_sycl_op_rms_norm_mul(*sycl_ctx, node, cgraph->nodes[i + 1]);
+            i++;
+            continue;
+        }
+        if (node->op == GGML_OP_GLU &&
+            ggml_get_glu_op(node) == GGML_GLU_OP_SWIGLU &&
+            ggml_sycl_glu_only_consumed_by_next(cgraph, i) &&
+            (ggml_sycl_glu_mul_mat_s8_fused(*sycl_ctx, node, cgraph->nodes[i + 1]) ||
+             ggml_sycl_glu_mul_mat_f16_fused(*sycl_ctx, node, cgraph->nodes[i + 1]))) {
             i++;
             continue;
         }
@@ -5069,10 +5392,12 @@ static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgra
                                ggml_op_name(node_op));
                 return false;
             case GGML_OP_FLASH_ATTN_EXT:
+#ifndef GGML_SYCL_GRAPH_DNNL_SUPPORTED
                 // oneDNN Graph chains the SDPA on events made outside the recording.
                 if (ggml_sycl_flash_attn_ext_uses_onednn(ctx->device, node)) {
                     return false;
                 }
+#endif
                 break;
             case GGML_OP_MUL_MAT:
                 // We cannot use graphs with ggml_sycl_mul_mat() when SYCL async memory allocation extensions are not available,
@@ -5339,6 +5664,21 @@ static bool ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, const g
                 }
                 return false;
             }
+        case GGML_OP_CONV_2D:
+            return (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16) &&
+                   op->src[1]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                   ggml_is_contiguous(op->src[0]) &&
+                   (ggml_is_contiguous(op->src[1]) || ggml_is_contiguous_channels(op->src[1])) &&
+                   ggml_is_contiguous(op);
+        case GGML_OP_COL2IM_1D:
+            return ggml_is_contiguous(op->src[0]) &&
+                   ((const int32_t *) op->op_params)[3] == GGML_COL2IM_1D_LAYOUT_CHANNELS_FIRST &&
+                   (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16
+#ifdef GGML_SYCL_HAS_BF16
+                    || op->type == GGML_TYPE_BF16
+#endif
+                   ) &&
+                   op->src[0]->type == op->type;
         case GGML_OP_CONV_2D_DW:
             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
                    (ggml_is_contiguous(op->src[1]) || ggml_is_contiguous_channels(op->src[1]));

@@ -61,4 +61,16 @@ template<typename dst_t, typename src_t>
 }
 
 
+// Coalesced quantized weights (AoS or planar SoA reorder) -> symmetric int8_t + f32 scales in ab layout [sb * M + row]
+bool ggml_sycl_w8a8_supports_type(ggml_type type);
+void ggml_sycl_dequantize_to_s8_gs256(ggml_type type, const void * __restrict__ src0, bool reordered,
+                                      int8_t * __restrict__ dst_s8, float * __restrict__ dst_sc_ab,
+                                      int64_t M, int64_t K, dpct::queue_ptr stream);
+
+// Coalesced F32 -> symmetric int8_t + f32 scales in ab layout [n * (K/256) + sb]
+void ggml_sycl_quantize_f32_to_s8_gs256(const float * __restrict__ src,
+                                        int8_t * __restrict__ dst_s8, float * __restrict__ dst_sc_ab,
+                                        int64_t N, int64_t K, dpct::queue_ptr stream);
+
+
 #endif  // GGML_SYCL_CONVERT_HPP

@@ -467,7 +467,8 @@ bool is_conv_transpose1d_col2im_fast_path_eligible(
     const ConvTranspose1dConfig & config) noexcept {
     return (core::uses_ggml_cuda_or_hip_backend(ctx.backend_type) ||
             ctx.backend_type == core::BackendType::Metal ||
-            ctx.backend_type == core::BackendType::Vulkan) &&
+            ctx.backend_type == core::BackendType::Vulkan ||
+            ctx.backend_type == core::BackendType::Sycl) &&
            config.dilation == 1;
 }
 
@@ -727,6 +728,7 @@ bool Conv2dModule::uses_implicit_gemm(core::BackendType backend, ggml_type input
     if (!config_.implicit_gemm || config_.cuda_cudnn || config_.impl == Conv2dImpl::Direct) return false;
     if (weight != GGML_TYPE_F16 && weight != GGML_TYPE_F32) return false;
     if (backend == core::BackendType::Vulkan) return true;
+    if (backend == core::BackendType::Sycl) return input == GGML_TYPE_F32;
     if (backend == core::BackendType::Metal) return input == GGML_TYPE_F32 && config_.in_channels % 32 == 0;
 #ifndef GGML_USE_MUSA
     if (core::uses_ggml_cuda_or_hip_backend(backend)) return input == GGML_TYPE_F32 && weight == GGML_TYPE_F16;
@@ -770,7 +772,7 @@ core::TensorValue Conv2dModule::build(
     const auto height = output_shape.dims[2];
     const auto width = output_shape.dims[3];
     const bool implicit = uses_implicit_gemm(ctx.backend_type, input.type, weights.weight.type);
-    if (implicit && ctx.backend_type != core::BackendType::Vulkan) {
+    if (implicit && ctx.backend_type != core::BackendType::Vulkan && ctx.backend_type != core::BackendType::Sycl) {
         const bool cuda_hip = core::uses_ggml_cuda_or_hip_backend(ctx.backend_type);
         auto * w = regular_conv_weight(ctx, weights.weight, "Conv2dModule").tensor;
         auto * x = cuda_hip ? tensor_layout::ensure_contiguous_layout_if_needed(ctx, input).tensor : input.tensor;

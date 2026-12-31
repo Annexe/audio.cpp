@@ -33,9 +33,9 @@ static void k_bin_bcast(const src0_t * src0, const src1_t * src1, dst_t * dst,
     const int i12 = i2 % ne12;
     const int i13 = i3 % ne13;
 
-    const size_t i_src0 =  i3*s03 +  i2*s02 +  i1*s01;
-    const size_t i_src1 = i13*s13 + i12*s12 + i11*s11;
-    const size_t i_dst  =  i3*s3  +  i2*s2  +  i1*s1;
+    const size_t i_src0 = (size_t) i3*s03 + (size_t) i2*s02 + (size_t) i1*s01;
+    const size_t i_src1 = (size_t)i13*s13 + (size_t)i12*s12 + (size_t)i11*s11;
+    const size_t i_dst  = (size_t) i3*s3  + (size_t) i2*s2  + (size_t) i1*s1;
 
     const src0_t * src0_row = src0 + i_src0;
     const src1_t * src1_row = src1 + i_src1;
@@ -73,9 +73,9 @@ static void k_bin_bcast_unravel(const src0_t * src0, const src1_t * src1, dst_t 
     const int i12 = i2 % ne12;
     const int i13 = i3 % ne13;
 
-    const size_t i_src0 =  i3*s03 +  i2*s02 +  i1*s01;
-    const size_t i_src1 = i13*s13 + i12*s12 + i11*s11;
-    const size_t i_dst  =  i3*s3  +  i2*s2  +  i1*s1;
+    const size_t i_src0 = (size_t) i3*s03 + (size_t) i2*s02 + (size_t) i1*s01;
+    const size_t i_src1 = (size_t)i13*s13 + (size_t)i12*s12 + (size_t)i11*s11;
+    const size_t i_dst  = (size_t) i3*s3  + (size_t) i2*s2  + (size_t) i1*s1;
 
     const src0_t * src0_row = src0 + i_src0;
     const src1_t * src1_row = src1 + i_src1;
