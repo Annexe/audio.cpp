@@ -11,6 +11,8 @@
 //
 
 #include "concat.hpp"
+#include <algorithm>
+#include <cstdint>
 
 static inline size_t elem_size(ggml_type t) {
     return ggml_type_size(t) / ggml_blck_size(t);
@@ -18,24 +20,27 @@ static inline size_t elem_size(ggml_type t) {
 
 template <typename T>
 static void concat_T_dim0(const T *x, const T *y, T *dst,
-                            const int ne0, const int ne00,
+                            const int64_t ne0, const int64_t ne00,
+                            const int64_t i2_offset, const int64_t ne2_total,
                             const sycl::nd_item<3> &item_ct1) {
-  int nidx = item_ct1.get_local_id(2) +
-             item_ct1.get_group(2) * item_ct1.get_local_range(2);
+  const int64_t nidx = item_ct1.get_local_id(2) +
+                       item_ct1.get_group(2) * item_ct1.get_local_range(2);
   if (nidx >= ne0) {
     return;
   }
-  // operation
-  int offset_dst = nidx + item_ct1.get_group(1) * ne0 +
-                   item_ct1.get_group(0) * ne0 * item_ct1.get_group_range(1);
+  const int64_t i1 = item_ct1.get_group(1);
+  const int64_t i2 = item_ct1.get_group(0) + i2_offset;
+  if (i2 >= ne2_total) {
+    return;
+  }
+  const int64_t ne1 = item_ct1.get_group_range(1);
+  const int64_t offset_dst = nidx + i1 * ne0 + i2 * ne0 * ne1;
   if (nidx < ne00) { // src0
-    int offset_src = nidx + item_ct1.get_group(1) * ne00 +
-                     item_ct1.get_group(0) * ne00 * item_ct1.get_group_range(1);
+    const int64_t offset_src = nidx + i1 * ne00 + i2 * ne00 * ne1;
     dst[offset_dst] = x[offset_src];
   } else {
-    int offset_src =
-        nidx - ne00 + item_ct1.get_group(1) * (ne0 - ne00) +
-        item_ct1.get_group(0) * (ne0 - ne00) * item_ct1.get_group_range(1);
+    const int64_t ne10 = ne0 - ne00;
+    const int64_t offset_src = (nidx - ne00) + i1 * ne10 + i2 * ne10 * ne1;
     dst[offset_dst] = y[offset_src];
   }
 }
@@ -92,25 +97,37 @@ template <typename T>
 static void concat_T_sycl(const T *x, const T *y, T *dst,
                             int ne00, int ne01, int ne02, int ne0, int ne1,
                             int ne2, int dim, queue_ptr stream) {
-  int num_blocks = (ne0 + SYCL_CONCAT_BLOCK_SIZE - 1) / SYCL_CONCAT_BLOCK_SIZE;
-  sycl::range<3> gridDim(ne2, ne1, num_blocks);
+  const int block_size = std::max(1, std::min(ne0, SYCL_CONCAT_BLOCK_SIZE));
+  const int num_blocks = (ne0 + block_size - 1) / block_size;
+  const int64_t threads_per_slice = (int64_t) ne1 * (int64_t) num_blocks * (int64_t) block_size;
+  const int64_t max_slices = threads_per_slice > 0
+      ? std::max<int64_t>(1, (int64_t) INT32_MAX / threads_per_slice)
+      : (int64_t) ne2;
   switch (dim) {
   case 0:
-      stream->parallel_for(sycl::nd_range<3>(gridDim * sycl::range<3>(1, 1, SYCL_CONCAT_BLOCK_SIZE),
-                                          sycl::range<3>(1, 1, SYCL_CONCAT_BLOCK_SIZE)),
-                        [=](sycl::nd_item<3> item_ct1) { concat_T_dim0<T>(x, y, dst, ne0, ne00, item_ct1); });
+      for (int64_t i2_off = 0; i2_off < ne2; i2_off += max_slices) {
+          const int chunk = (int) std::min<int64_t>(max_slices, ne2 - i2_off);
+          sycl::range<3> gridDim(chunk, ne1, num_blocks);
+          stream->parallel_for(sycl::nd_range<3>(gridDim * sycl::range<3>(1, 1, block_size),
+                                              sycl::range<3>(1, 1, block_size)),
+                            [=](sycl::nd_item<3> item_ct1) { concat_T_dim0<T>(x, y, dst, ne0, ne00, i2_off, ne2, item_ct1); });
+      }
       break;
-  case 1:
-      stream->parallel_for(sycl::nd_range<3>(gridDim * sycl::range<3>(1, 1, SYCL_CONCAT_BLOCK_SIZE),
-                                          sycl::range<3>(1, 1, SYCL_CONCAT_BLOCK_SIZE)),
+  case 1: {
+      sycl::range<3> gridDim(ne2, ne1, num_blocks);
+      stream->parallel_for(sycl::nd_range<3>(gridDim * sycl::range<3>(1, 1, block_size),
+                                          sycl::range<3>(1, 1, block_size)),
                         [=](sycl::nd_item<3> item_ct1) { concat_T_dim1<T>(x, y, dst, ne0, ne01, item_ct1); });
       break;
+  }
   // dim >=2 will be dispatched to the default path
-  default:
-      stream->parallel_for(sycl::nd_range<3>(gridDim * sycl::range<3>(1, 1, SYCL_CONCAT_BLOCK_SIZE),
-                                          sycl::range<3>(1, 1, SYCL_CONCAT_BLOCK_SIZE)),
+  default: {
+      sycl::range<3> gridDim(ne2, ne1, num_blocks);
+      stream->parallel_for(sycl::nd_range<3>(gridDim * sycl::range<3>(1, 1, block_size),
+                                          sycl::range<3>(1, 1, block_size)),
                         [=](sycl::nd_item<3> item_ct1) { concat_T_dim2<T>(x, y, dst, ne0, ne02, item_ct1); });
       break;
+  }
   }
 }
 
