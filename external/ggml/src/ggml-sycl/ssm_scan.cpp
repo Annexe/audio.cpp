@@ -154,3 +154,225 @@ void ggml_sycl_ssm_scan(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/7);
     ggml_sycl_op_ssm_scan(ctx, dst);
 }
+
+template <int STATE_CAP>
+static void kernel_ssm_scan_mamba1(
+    sycl::queue & q,
+    const char * initial_bytes,
+    const char * x_bytes,
+    const char * projected_bytes,
+    const float * A,
+    const int32_t * ids,
+    const float * dt_w,
+    const float * dt_bias,
+    const float * D,
+    const char * gate_bytes,
+    float * output,
+    float * final_state,
+    int64_t state_size_arg,
+    int64_t channels,
+    int64_t tokens,
+    int64_t sequences,
+    int64_t rank,
+    int64_t decay_stride,
+    int64_t init_nb2,
+    int64_t init_nb3,
+    int64_t x_nb2,
+    int64_t x_nb3,
+    int64_t proj_nb1,
+    int64_t proj_nb2,
+    int64_t gate_nb1,
+    int64_t gate_nb2
+) {
+    const int64_t total_work = sequences * channels;
+    if (total_work <= 0) {
+        return;
+    }
+    constexpr int64_t work_group_size = 128;
+    const int64_t needed_groups = (total_work + work_group_size - 1) / work_group_size;
+    const int64_t num_work_groups = needed_groups < 65535 ? needed_groups : 65535;
+    const int64_t grid_stride = num_work_groups * work_group_size;
+    const int64_t state_size = (STATE_CAP == 16) ? 16 : state_size_arg;
+
+    q.parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(grid_stride)),
+                          sycl::range<1>(static_cast<size_t>(work_group_size))),
+        [=](sycl::nd_item<1> item) {
+            for (int64_t idx = static_cast<int64_t>(item.get_global_id(0));
+                 idx < total_work;
+                 idx += grid_stride) {
+                const int64_t ch  = idx % channels;
+                const int64_t seq = idx / channels;
+
+                const int64_t slot = static_cast<int64_t>(ids[seq]);
+                const float * init_ptr = reinterpret_cast<const float *>(
+                    initial_bytes + slot * init_nb3 + ch * init_nb2);
+                const float * dw_ch = dt_w + ch * rank;
+                const float * a_ch  = A + ch * decay_stride;
+                const float   b_dt  = dt_bias[ch];
+                const float   skip  = D[ch];
+
+                const char * x_seq    = x_bytes + seq * x_nb3 + ch * sizeof(float);
+                const char * proj_seq = projected_bytes + seq * proj_nb2;
+                const char * gate_seq = gate_bytes + seq * gate_nb2 + ch * sizeof(float);
+                float * out_seq = output + seq * tokens * channels + ch;
+                float * st_dst  = final_state + (seq * channels + ch) * state_size;
+
+                if constexpr (STATE_CAP > 0) {
+                    float state[STATE_CAP];
+                    float decay[STATE_CAP];
+                    if constexpr (STATE_CAP == 16) {
+                        #pragma unroll
+                        for (int n = 0; n < 16; ++n) {
+                            state[n] = init_ptr[n];
+                            decay[n] = a_ch[decay_stride == 1 ? 0 : n];
+                        }
+                    } else {
+                        for (int64_t n = 0; n < state_size; ++n) {
+                            state[n] = init_ptr[n];
+                            decay[n] = a_ch[decay_stride == 1 ? 0 : n];
+                        }
+                    }
+
+                    for (int64_t t = 0; t < tokens; ++t) {
+                        const float * p = reinterpret_cast<const float *>(proj_seq + t * proj_nb1);
+                        float delta = b_dt;
+                        for (int64_t k = 0; k < rank; ++k) {
+                            delta = sycl::fma(dw_ch[k], p[k], delta);
+                        }
+                        const float dt = delta <= 20.0f ? sycl::log1p(sycl::exp(delta)) : delta;
+                        const float sample = *reinterpret_cast<const float *>(x_seq + t * x_nb2);
+                        const float injection = sample * dt;
+
+                        float sum = 0.0f;
+                        if constexpr (STATE_CAP == 16) {
+                            #pragma unroll
+                            for (int n = 0; n < 16; ++n) {
+                                const float factor = sycl::exp(dt * decay[n]);
+                                state[n] = sycl::fma(state[n], factor, p[rank + n] * injection);
+                                sum = sycl::fma(state[n], p[rank + 16 + n], sum);
+                            }
+                        } else {
+                            for (int64_t n = 0; n < state_size; ++n) {
+                                const float factor = sycl::exp(dt * decay[n]);
+                                state[n] = sycl::fma(state[n], factor, p[rank + n] * injection);
+                                sum = sycl::fma(state[n], p[rank + state_size + n], sum);
+                            }
+                        }
+
+                        const float z = *reinterpret_cast<const float *>(gate_seq + t * gate_nb1);
+                        const float silu_z = z / (1.0f + sycl::exp(-z));
+                        out_seq[t * channels] = silu_z * (sum + sample * skip);
+                    }
+
+                    if constexpr (STATE_CAP == 16) {
+                        #pragma unroll
+                        for (int n = 0; n < 16; ++n) {
+                            st_dst[n] = state[n];
+                        }
+                    } else {
+                        for (int64_t n = 0; n < state_size; ++n) {
+                            st_dst[n] = state[n];
+                        }
+                    }
+                } else {
+                    for (int64_t n = 0; n < state_size; ++n) {
+                        st_dst[n] = init_ptr[n];
+                    }
+                    for (int64_t t = 0; t < tokens; ++t) {
+                        const float * p = reinterpret_cast<const float *>(proj_seq + t * proj_nb1);
+                        float delta = b_dt;
+                        for (int64_t k = 0; k < rank; ++k) {
+                            delta = sycl::fma(dw_ch[k], p[k], delta);
+                        }
+                        const float dt = delta <= 20.0f ? sycl::log1p(sycl::exp(delta)) : delta;
+                        const float sample = *reinterpret_cast<const float *>(x_seq + t * x_nb2);
+                        const float injection = sample * dt;
+
+                        float sum = 0.0f;
+                        for (int64_t n = 0; n < state_size; ++n) {
+                            const float a_n = a_ch[decay_stride == 1 ? 0 : n];
+                            const float factor = sycl::exp(dt * a_n);
+                            const float s_new = sycl::fma(st_dst[n], factor, p[rank + n] * injection);
+                            st_dst[n] = s_new;
+                            sum = sycl::fma(s_new, p[rank + state_size + n], sum);
+                        }
+
+                        const float z = *reinterpret_cast<const float *>(gate_seq + t * gate_nb1);
+                        const float silu_z = z / (1.0f + sycl::exp(-z));
+                        out_seq[t * channels] = silu_z * (sum + sample * skip);
+                    }
+                }
+            }
+        });
+}
+
+void ggml_sycl_ssm_scan_mamba1(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/9);
+    const ggml_tensor * initial   = dst->src[0];
+    const ggml_tensor * x         = dst->src[1];
+    const ggml_tensor * projected = dst->src[2];
+    const ggml_tensor * A         = dst->src[3];
+    const ggml_tensor * ids       = dst->src[4];
+    const ggml_tensor * dt_w      = dst->src[5];
+    const ggml_tensor * dt_bias   = dst->src[6];
+    const ggml_tensor * D         = dst->src[7];
+    const ggml_tensor * gate      = dst->src[8];
+
+    GGML_ASSERT(initial->type   == GGML_TYPE_F32 && ggml_is_contiguous(initial));
+    GGML_ASSERT(x->type         == GGML_TYPE_F32 && x->nb[0] == sizeof(float) && x->nb[1] == sizeof(float));
+    GGML_ASSERT(projected->type == GGML_TYPE_F32 && projected->nb[0] == sizeof(float));
+    GGML_ASSERT(A->type         == GGML_TYPE_F32 && ggml_is_contiguous(A));
+    GGML_ASSERT(ids->type       == GGML_TYPE_I32 && ggml_is_contiguous(ids));
+    GGML_ASSERT(dt_w->type      == GGML_TYPE_F32 && ggml_is_contiguous(dt_w));
+    GGML_ASSERT(dt_bias->type   == GGML_TYPE_F32 && ggml_is_contiguous(dt_bias));
+    GGML_ASSERT(D->type         == GGML_TYPE_F32 && ggml_is_contiguous(D));
+    GGML_ASSERT(gate->type      == GGML_TYPE_F32 && gate->nb[0] == sizeof(float));
+    GGML_ASSERT(dst->type       == GGML_TYPE_F32 && ggml_is_contiguous(dst));
+
+    const int64_t state_size   = initial->ne[0];
+    const int64_t channels     = x->ne[1];
+    const int64_t tokens       = x->ne[2];
+    const int64_t sequences    = x->ne[3];
+    const int64_t rank         = dt_w->ne[0];
+    const int64_t decay_stride = A->ne[0];
+
+    GGML_ASSERT(decay_stride == state_size || decay_stride == 1);
+    GGML_ASSERT(channels * tokens * sequences + state_size * channels * sequences == ggml_nelements(dst));
+
+    dpct::queue_ptr stream = ctx.stream();
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+
+    float * output      = static_cast<float *>(dst->data);
+    float * final_state = output + channels * tokens * sequences;
+
+    auto launch = [&](auto cap_tag) {
+        constexpr int CAP = decltype(cap_tag)::value;
+        kernel_ssm_scan_mamba1<CAP>(
+            *stream,
+            static_cast<const char *>(initial->data),
+            static_cast<const char *>(x->data),
+            static_cast<const char *>(projected->data),
+            static_cast<const float *>(A->data),
+            static_cast<const int32_t *>(ids->data),
+            static_cast<const float *>(dt_w->data),
+            static_cast<const float *>(dt_bias->data),
+            static_cast<const float *>(D->data),
+            static_cast<const char *>(gate->data),
+            output,
+            final_state,
+            state_size, channels, tokens, sequences, rank, decay_stride,
+            static_cast<int64_t>(initial->nb[2]), static_cast<int64_t>(initial->nb[3]),
+            static_cast<int64_t>(x->nb[2]), static_cast<int64_t>(x->nb[3]),
+            static_cast<int64_t>(projected->nb[1]), static_cast<int64_t>(projected->nb[2]),
+            static_cast<int64_t>(gate->nb[1]), static_cast<int64_t>(gate->nb[2]));
+    };
+
+    if (state_size == 16) {
+        launch(std::integral_constant<int, 16>{});
+    } else if (state_size <= 64) {
+        launch(std::integral_constant<int, 64>{});
+    } else {
+        launch(std::integral_constant<int, 0>{});
+    }
+}

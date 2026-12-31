@@ -4857,6 +4857,9 @@ static bool ggml_sycl_compute_forward(ggml_backend_sycl_context & ctx, struct gg
         case GGML_OP_SSM_SCAN:
             ggml_sycl_ssm_scan(ctx, dst);
             break;
+        case GGML_OP_SSM_SCAN_MAMBA1:
+            ggml_sycl_ssm_scan_mamba1(ctx, dst);
+            break;
         case GGML_OP_FILL:
             ggml_sycl_fill(ctx, dst);
             break;
@@ -6018,6 +6021,17 @@ static bool ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, const g
                 // TODO Mamba-1 not yet ported to SYCL
                 return false;
             }
+        case GGML_OP_SSM_SCAN_MAMBA1:
+            return op->type == GGML_TYPE_F32 && ggml_is_contiguous(op) &&
+                   op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]) &&
+                   op->src[1]->type == GGML_TYPE_F32 && op->src[1]->nb[0] == sizeof(float) && op->src[1]->nb[1] == sizeof(float) &&
+                   op->src[2]->type == GGML_TYPE_F32 && op->src[2]->nb[0] == sizeof(float) &&
+                   op->src[3]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[3]) &&
+                   op->src[4]->type == GGML_TYPE_I32 && ggml_is_contiguous(op->src[4]) &&
+                   op->src[5]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[5]) &&
+                   op->src[6]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[6]) &&
+                   op->src[7]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[7]) &&
+                   op->src[8]->type == GGML_TYPE_F32 && op->src[8]->nb[0] == sizeof(float);
         case GGML_OP_FILL:
         case GGML_OP_CUMSUM:
         case GGML_OP_DIAG:
