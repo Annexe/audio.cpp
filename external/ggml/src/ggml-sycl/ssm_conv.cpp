@@ -194,8 +194,9 @@ static void kernel_ssm_conv_causal_silu(
                     }
                 }
 
+                constexpr float kLog2e = 1.4426950408889634f;
                 const float val = sum + bias[ch];
-                dst_data[idx] = val / (1.0f + sycl::exp(-val));
+                dst_data[idx] = val * sycl::native::recip(1.0f + sycl::native::exp2(-val * kLog2e));
             }
         });
 }
