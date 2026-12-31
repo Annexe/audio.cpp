@@ -4689,6 +4689,7 @@ static bool ggml_sycl_compute_forward(ggml_backend_sycl_context & ctx, struct gg
             ggml_sycl_rope_back(ctx, dst);
             break;
         case GGML_OP_IM2COL:
+        case GGML_OP_IM2COL_FAST_1D:
             ggml_sycl_im2col(ctx, dst);
             break;
         case GGML_OP_IM2COL_3D:
@@ -5600,6 +5601,7 @@ static bool ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_ROPE:
         case GGML_OP_ROPE_BACK:
         case GGML_OP_IM2COL:
+        case GGML_OP_IM2COL_FAST_1D:
         case GGML_OP_IM2COL_3D:
         case GGML_OP_UPSCALE:
             return true;
