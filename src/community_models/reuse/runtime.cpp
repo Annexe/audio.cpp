@@ -326,7 +326,8 @@ private:
         auto * projected = modules::TransposeModule({{0, 2, 1, 3}, 3}).build(ctx, projection).tensor;
         // The explicit causal op consumes the strided projection directly; conv weights are F32.
         const bool fused_mamba = ctx.backend_type == core::BackendType::Metal ||
-            ctx.backend_type == core::BackendType::Vulkan;
+            ctx.backend_type == core::BackendType::Vulkan ||
+            ctx.backend_type == core::BackendType::Sycl;
         const bool compact_scan = fused_mamba &&
             weights_.at(prefix + ".dt_proj.weight").tensor->type == GGML_TYPE_F32;
         const auto sequence_shape = TensorShape::from_dims({batch, length, 256});
